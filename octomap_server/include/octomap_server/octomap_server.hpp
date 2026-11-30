@@ -168,6 +168,7 @@ protected:
   void updateNodeTracked(const octomap::OcTreeKey & key, bool occupied, bool track);
   bool deltaWanted() const;
   void publishDelta(const rclcpp::Time & rostime);
+  void appendRemovedVoxel(const octomap::OcTreeKey & key, float occupancy);
   /// something happened that deltas cannot express (reset, clear_bbox, file load)
   void bumpDeltaEpoch();
   /// keep only the points whose WORLD height is inside the nav2 z range, publish them
@@ -305,7 +306,7 @@ protected:
     const octomap::OcTreeKey & key, const octomap::point3d & origin,
     bool fresh_return, ClearingClock::time_point now, bool track_delta);
   void clearConfirmedVoxels(
-    const octomap::KeySet & confirmed, ClearingClock::time_point now);
+    const octomap::KeySet & confirmed, ClearingClock::time_point now, bool track_delta);
   bool eraseSparseVoxels(const octomap::KeySet & keys);
   void resetClearingEvidence();
 
@@ -369,6 +370,7 @@ protected:
   bool publish_delta_{false};
   double delta_changed_min_logodds_{0.0};
   uint32_t delta_epoch_{0};
+  int64_t occupied_stamp_ns_{0};
   DeltaPointCloud delta_added_;
   DeltaPointCloud delta_removed_;
   DeltaPointCloud delta_changed_;

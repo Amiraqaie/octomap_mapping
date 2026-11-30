@@ -22,8 +22,8 @@ This fork changes how `octomap_server` publishes its outputs:
 4. **Height-cropped point clouds for Nav2**: up to two input clouds (for example the SLAM cloud and the
    sensor cloud) are cropped in height and republished, one for the global and one for the local costmap.
 
-Everything new is opt-in. With `dynamic_z_range:=false` and `publish_delta:=false` the node behaves
-as before, except for point 1.
+The dynamic height slice and delta stream are opt-in. The occupied centers snapshot
+always describes the full map on its finest voxel grid.
 
 ### Usage
 
@@ -113,29 +113,32 @@ Existing parameters keep their meaning. `occupancy_min_z` and `occupancy_max_z` 
 | `octomap_delta_added` | `sensor_msgs/PointCloud2` (XYZI) | Voxels that became occupied. |
 | `octomap_delta_removed` | `sensor_msgs/PointCloud2` (XYZI) | Voxels that are no longer occupied. |
 | `octomap_delta_changed` | `sensor_msgs/PointCloud2` (XYZI) | Voxels that stay occupied but whose log-odds changed by more than `delta_changed_min_logodds`. |
-| `octomap_delta_epoch` | `std_msgs/UInt32` (latched) | Increments when the map was reset, partly cleared or loaded from a file. |
+| `octomap_delta_epoch` | `std_msgs/UInt32` (latched) | Legacy notification for a full reset or a file load. |
 | `nav2_global_cloud` | `sensor_msgs/PointCloud2` | `nav2_global_cloud_in`, cropped in height. For the Nav2 global costmap. |
 | `nav2_local_cloud` | `sensor_msgs/PointCloud2` | `nav2_local_cloud_in`, cropped in height. For the Nav2 local costmap. |
 
-### Delta clouds
+### Rebuilding the occupied voxel set
 
-* Points are voxel centers at the finest resolution of the tree, independent of pruning and of `max_depth`.
-* The `intensity` field is the occupancy probability of the voxel after the update.
-* All three clouds carry the stamp of the input point cloud that caused the update.
-* The clouds are published only when at least one of them is not empty, and only while `publish_delta`
-  is `true` and somebody subscribes to one of them.
-* Deltas cover the whole tree. The height slice and the speckle filter do not apply to them.
-* The delta topics are reliable with a queue depth of 10 and are not latched. Subscribe with reliable
-  QoS: a lost message leaves your copy of the map out of sync.
+1. Subscribe to `octomap_point_cloud_centers` with reliable, transient-local QoS.
+   Use each accepted snapshot to replace the occupied set, including an empty snapshot.
+2. With `publish_delta:=true`, subscribe to `octomap_delta_added` and
+   `octomap_delta_removed` with reliable QoS. Buffer messages until the first
+   snapshot and apply updates newer than its header stamp. Insert added voxels
+   and erase removed voxels. The snapshot and deltas share a transaction stamp.
+3. Compare points on the tree's finest grid. All three topics use the same
+   voxel centers, including the individual voxels represented by pruned leaves.
+   For keying by grid index, use the OctoMap key conversion or
+   `floor(coordinate / resolution)`.
 
-#### Rebuilding a map from the deltas
+A removal covers both occupied-to-free and occupied-to-unknown transitions.
+An absent point may be free or unknown. Use the full OctoMap when that
+distinction matters. The occupied-set stream covers the whole map regardless
+of the visualization slice or speckle filter.
 
-1. Start from an `octomap_binary` message (latched) with stamp `T0`.
-2. For every delta with a stamp greater than `T0`: erase the `removed` voxels, insert the `added`
-   voxels, update the `changed` voxels. Identify a voxel by `round(coordinate / resolution)`.
-3. If `octomap_delta_epoch` changes, drop your map and start again from step 1 with the next
-   `octomap_binary` message. This happens after `~/reset`, `~/clear_bbox` and loading a file, which
-   cannot be expressed as deltas.
+Deltas use reliable, volatile QoS with a queue depth of 10. Use a fresh
+snapshot after connecting or falling behind. The optional changed topic
+carries occupancy-only weight updates, and the legacy epoch topic remains
+available to existing subscribers.
 
 ### Cropped clouds for Nav2
 

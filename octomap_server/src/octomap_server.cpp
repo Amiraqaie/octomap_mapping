@@ -57,6 +57,24 @@ bool update_param(const std::vector<rclcpp::Parameter> & p, const std::string & 
   }
   return false;
 }
+
+// Visit the base-resolution voxels represented by a possibly pruned leaf.
+template<typename Leaf, typename Callback>
+void forEachVoxelKey(const Leaf & leaf, unsigned tree_depth, Callback callback)
+{
+  const unsigned width = 1u << (tree_depth - leaf.getDepth());
+  const auto key = leaf.getKey();
+  const unsigned x0 = key[0] & ~(width - 1);
+  const unsigned y0 = key[1] & ~(width - 1);
+  const unsigned z0 = key[2] & ~(width - 1);
+  for (unsigned x = x0; x < x0 + width; ++x) {
+    for (unsigned y = y0; y < y0 + width; ++y) {
+      for (unsigned z = z0; z < z0 + width; ++z) {
+        callback(octomap::OcTreeKey(x, y, z));
+      }
+    }
+  }
+}
 }  // namespace
 namespace octomap_server
 {
@@ -339,7 +357,8 @@ OctomapServer::OctomapServer(
   marker_pub_ = create_publisher<MarkerArray>("occupied_cells_vis_array", qos);
   binary_map_pub_ = create_publisher<Octomap>("octomap_binary", qos);
   full_map_pub_ = create_publisher<Octomap>("octomap_full", qos);
-  point_cloud_pub_ = create_publisher<PointCloud2>("octomap_point_cloud_centers", qos);
+  point_cloud_pub_ = create_publisher<PointCloud2>(
+    "octomap_point_cloud_centers", rclcpp::QoS(1).transient_local());
   free_point_cloud_pub_ = create_publisher<PointCloud2>("octomap_free_point_cloud_centers", qos);  // NEW
   map_pub_ = create_publisher<OccupancyGrid>("projected_map", qos.keep_last(5));
   fmarker_pub_ = create_publisher<MarkerArray>("free_cells_vis_array", qos);
@@ -769,7 +788,7 @@ bool OctomapServer::eraseSparseVoxels(const octomap::KeySet & keys)
 }
 
 void OctomapServer::clearConfirmedVoxels(
-  const octomap::KeySet & confirmed, ClearingClock::time_point now)
+  const octomap::KeySet & confirmed, ClearingClock::time_point now, bool track_delta)
 {
   octomap::KeySet sparse;
   for (const auto & key : confirmed) {
@@ -794,7 +813,6 @@ void OctomapServer::clearConfirmedVoxels(
     }
   }
 
-  bool cleared_to_unknown = false;
   for (const auto & key : confirmed) {
     if (octree_->search(key)) {
       continue;
@@ -804,11 +822,10 @@ void OctomapServer::clearConfirmedVoxels(
     evidence.scans = 0;
     updateMinKey(key, update_bbox_min_);
     updateMaxKey(key, update_bbox_max_);
-    cleared_to_unknown = true;
-  }
-  if (cleared_to_unknown) {
-    // A delta removal alone cannot distinguish unknown from free.
-    bumpDeltaEpoch();
+    if (track_delta) {
+      // The voxel left the occupied set. Its octree entry remains absent.
+      appendRemovedVoxel(key, 0.5f);
+    }
   }
 }
 
@@ -937,7 +954,7 @@ void OctomapServer::insertScan(
   }
 
   if (!confirmed.empty()) {
-    clearConfirmedVoxels(confirmed, now);
+    clearConfirmedVoxels(confirmed, now, track_delta);
   }
 
   // TODO(someone): eval lazy+updateInner vs. proper insertion
@@ -986,9 +1003,16 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
 {
   const auto start_time = rclcpp::Clock{}.now();
   const size_t octomap_size = octree_->size();
-  // TODO(someone): estimate num occ. voxels for size of arrays (reserve)
-  if (octomap_size <= 1) {
-    RCLCPP_WARN(get_logger(), "Nothing to publish, octree is empty");
+  // One increasing stamp identifies a transaction on all three topics.
+  occupied_stamp_ns_ = std::max(rostime.nanoseconds(), occupied_stamp_ns_ + 1);
+  const rclcpp::Time occupied_stamp(occupied_stamp_ns_, rostime.get_clock_type());
+  if (octomap_size == 0) {
+    PointCloud2 cloud;
+    pcl::toROSMsg(pcl::PointCloud<PCLPoint>{}, cloud);
+    cloud.header.frame_id = world_frame_id_;
+    cloud.header.stamp = occupied_stamp;
+    point_cloud_pub_->publish(cloud);
+    publishDelta(occupied_stamp);
     return;
   }
 
@@ -1011,12 +1035,6 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
     (latched_topics_ ||
     marker_pub_->get_subscription_count() +
     marker_pub_->get_intra_process_subscription_count() > 0);
-  bool publish_point_cloud =
-    (latched_topics_ ||
-    point_cloud_pub_->get_subscription_count() +
-    point_cloud_pub_->get_intra_process_subscription_count() +
-    nav2_global_pub_->get_subscription_count() +
-    nav2_global_pub_->get_intra_process_subscription_count() > 0);
   bool publish_free_point_cloud =
     publish_free_space_ &&
     (latched_topics_ ||
@@ -1050,6 +1068,31 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
   // init pointcloud:
   pcl::PointCloud<PCLPoint> pcl_cloud;
 
+  const auto appendOccupiedLeaf = [&](const auto & leaf) {
+    forEachVoxelKey(leaf, tree_depth_, [&](const octomap::OcTreeKey & key) {
+      const auto center = octree_->keyToCoord(key);
+      PCLPoint point;
+      point.x = center.x();
+      point.y = center.y();
+      point.z = center.z();
+#ifdef COLOR_OCTOMAP_SERVER
+      const auto color = leaf->getColor();
+      point.r = color.r;
+      point.g = color.g;
+      point.b = color.b;
+#endif
+      pcl_cloud.push_back(point);
+    });
+  };
+  // A shallower visualization depth can include mixed-occupancy inner nodes.
+  if (max_tree_depth_ != tree_depth_) {
+    for (auto it = octree_->begin_leafs(), end = octree_->end_leafs(); it != end; ++it) {
+      if (octree_->isNodeOccupied(*it)) {
+        appendOccupiedLeaf(it);
+      }
+    }
+  }
+
   // free-space centers are always plain XYZ (a free voxel has no color)
   pcl::PointCloud<pcl::PointXYZ> pcl_free_cloud;
 
@@ -1080,6 +1123,10 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
       int g = it->getColor().g;
       int b = it->getColor().b;
 #endif
+
+      if (max_tree_depth_ == tree_depth_) {
+        appendOccupiedLeaf(it);
+      }
 
       // Ignore speckles in the map:
       if (filter_speckles_ && (it.getDepth() == tree_depth_ + 1) && isSpeckleNode(it.getKey())) {
@@ -1136,21 +1183,6 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
 #endif
       }
 
-      // insert into pointcloud:
-      if (publish_point_cloud) {
-#ifdef COLOR_OCTOMAP_SERVER
-        PCLPoint _point = PCLPoint();
-        _point.x = x;
-        _point.y = y;
-        _point.z = z;
-        _point.r = r;
-        _point.g = g;
-        _point.b = b;
-        pcl_cloud.push_back(_point);
-#else
-        pcl_cloud.push_back(PCLPoint(x, y, z));
-#endif
-      }
     } else {  // node not occupied
       // 2D projection: only inside the (possibly dynamic) z slice
       if (in_slice) {
@@ -1241,12 +1273,12 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
 
     fmarker_pub_->publish(free_nodes_vis);
   }
-  // finish pointcloud:
-  if (publish_point_cloud) {
+  // Publish the authoritative occupied-set snapshot.
+  {
     PointCloud2 cloud;
     pcl::toROSMsg(pcl_cloud, cloud);
     cloud.header.frame_id = world_frame_id_;
-    cloud.header.stamp = rostime;
+    cloud.header.stamp = occupied_stamp;
 
     // Original OctoMap point cloud
     point_cloud_pub_->publish(cloud);
@@ -1270,7 +1302,7 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
   if (publish_full_map) {
     publishFullOctoMap(rostime);
   }
-  publishDelta(rostime);   // CHANGED
+  publishDelta(occupied_stamp);
   double total_elapsed = (rclcpp::Clock{}.now() - start_time).seconds();
   RCLCPP_DEBUG(get_logger(), "Map publishing in OctomapServer took %f sec", total_elapsed);
 }
@@ -1316,11 +1348,16 @@ bool OctomapServer::clearBBoxSrv(
   const auto max = octomap::pointMsgToOctomap(req->max);
 
   const double thres_min = octree_->getClampingThresMin();
+  const bool track_delta = deltaWanted();
   for (auto it = octree_->begin_leafs_bbx(min, max),
     end = octree_->end_leafs_bbx(); it != end; ++it)
   {
+    if (track_delta && octree_->isNodeOccupied(*it)) {
+      forEachVoxelKey(it, tree_depth_, [&](const octomap::OcTreeKey & key) {
+        appendRemovedVoxel(key, thres_min);
+      });
+    }
     it->setLogOdds(octomap::logodds(thres_min));
-    // octree_->updateNode(it.getKey(), -6.0f);
   }
   for (auto it = clearing_evidence_.begin(); it != clearing_evidence_.end();) {
     const auto point = octree_->keyToCoord(it->first);
@@ -1335,7 +1372,6 @@ bool OctomapServer::clearBBoxSrv(
   }
   // TODO(someone): eval which is faster (setLogOdds+updateInner or updateNode)
   octree_->updateInnerOccupancy();
-  bumpDeltaEpoch();   // CHANGED
   publishAll(now());
 
   return true;
@@ -1348,9 +1384,18 @@ bool OctomapServer::resetSrv(
   MarkerArray occupied_nodes_vis;
   occupied_nodes_vis.markers.resize(tree_depth_ + 1);
   const auto rostime = now();
+  bumpDeltaEpoch();
+  if (deltaWanted()) {
+    for (auto it = octree_->begin_leafs(), end = octree_->end_leafs(); it != end; ++it) {
+      if (octree_->isNodeOccupied(*it)) {
+        forEachVoxelKey(it, tree_depth_, [&](const octomap::OcTreeKey & key) {
+          appendRemovedVoxel(key, 0.5f);
+        });
+      }
+    }
+  }
   octree_->clear();
   resetClearingEvidence();
-  bumpDeltaEpoch();   // CHANGED
   // clear 2D map:
   gridmap_.data.clear();
   gridmap_.info.height = 0.0;
@@ -1990,6 +2035,17 @@ void OctomapServer::updateNodeTracked(
   {
     delta_changed_.push_back(p);
   }
+}
+
+void OctomapServer::appendRemovedVoxel(const octomap::OcTreeKey & key, float occupancy)
+{
+  const auto center = octree_->keyToCoord(key);
+  pcl::PointXYZI point;
+  point.x = center.x();
+  point.y = center.y();
+  point.z = center.z();
+  point.intensity = occupancy;
+  delta_removed_.push_back(point);
 }
 
 void OctomapServer::publishDelta(const rclcpp::Time & rostime)
