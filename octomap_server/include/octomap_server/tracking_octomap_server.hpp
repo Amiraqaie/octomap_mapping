@@ -43,7 +43,8 @@ public:
   void trackCallback(const PointCloud2::ConstSharedPtr cloud);
   void insertScan(
     const tf2::Vector3 & sensor_origin,
-    const PCLPointCloud & ground, const PCLPointCloud & nonground);
+    const PCLPointCloud & ground, const PCLPointCloud & nonground,
+    const rclcpp::Time & stamp) override;
 
 protected:
   void trackChanges();

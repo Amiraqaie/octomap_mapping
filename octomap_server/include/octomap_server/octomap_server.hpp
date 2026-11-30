@@ -76,6 +76,8 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -110,7 +112,8 @@ public:
   using BBoxSrv = octomap_msgs::srv::BoundingBoxQuery;
   using ResetSrv = std_srvs::srv::Empty;
 
-  explicit OctomapServer(const rclcpp::NodeOptions & node_options);
+  explicit OctomapServer(
+    const rclcpp::NodeOptions & node_options, bool confirm_clearing_by_default = true);
   virtual bool onOctomapBinarySrv(
     const std::shared_ptr<OctomapSrv::Request> req,
     const std::shared_ptr<OctomapSrv::Response> res);
@@ -178,10 +181,11 @@ protected:
   * @param sensor_origin origin of the measurements for raycasting
   * @param ground scan endpoints on the ground plane (only clear space)
   * @param nonground all other endpoints (clear up to occupied endpoint)
+  * @param stamp original cloud timestamp, used to count each observation once
   */
   virtual void insertScan(
     const tf2::Vector3 & sensor_origin, const PCLPointCloud & ground,
-    const PCLPointCloud & nonground);
+    const PCLPointCloud & nonground, const rclcpp::Time & stamp);
 
   /// label the input cloud "pc" into ground and nonground.
   /// Should be in the robot's fixed frame (not world!)
@@ -285,6 +289,34 @@ protected:
   octomap::KeyRay key_ray_;  // temp storage for ray casting
   octomap::OcTreeKey update_bbox_min_;
   octomap::OcTreeKey update_bbox_max_;
+
+  using ClearingClock = std::chrono::steady_clock;
+
+  struct ClearingEvidence
+  {
+    ClearingClock::time_point first_seen;
+    octomap::point3d first_origin;
+    int64_t scans = 0;
+    bool separated_viewpoint = false;
+    bool awaiting_free_confirmation = false;
+  };
+
+  bool applyClearingRay(
+    const octomap::OcTreeKey & key, const octomap::point3d & origin,
+    bool fresh_return, ClearingClock::time_point now, bool track_delta);
+  void clearConfirmedVoxels(
+    const octomap::KeySet & confirmed, ClearingClock::time_point now);
+  bool eraseSparseVoxels(const octomap::KeySet & keys);
+  void resetClearingEvidence();
+
+  bool confirm_clearing_;
+  int64_t clearing_scans_, clearing_free_scans_;
+  double clearing_viewpoint_distance_, clearing_evidence_window_;
+  int64_t last_clearing_scan_stamp_ = 0;
+  ClearingClock::time_point next_clearing_cleanup_{};
+  ClearingClock::time_point next_sparse_clear_{};
+  std::unordered_map<octomap::OcTreeKey, ClearingEvidence, octomap::OcTreeKey::KeyHash>
+    clearing_evidence_;
 
   double max_range_;
   std::string world_frame_id_;  // the map frame

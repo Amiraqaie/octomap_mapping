@@ -32,7 +32,7 @@
 namespace octomap_server
 {
 TrackingOctomapServer::TrackingOctomapServer(const rclcpp::NodeOptions & node_options)
-: OctomapServer(node_options)
+: OctomapServer(node_options, false)
 {
   using std::placeholders::_1;
 
@@ -65,9 +65,10 @@ TrackingOctomapServer::TrackingOctomapServer(const rclcpp::NodeOptions & node_op
 }
 
 void TrackingOctomapServer::insertScan(
-  const tf2::Vector3 & sensor_origin, const PCLPointCloud & ground, const PCLPointCloud & nonground)
+  const tf2::Vector3 & sensor_origin, const PCLPointCloud & ground,
+  const PCLPointCloud & nonground, const rclcpp::Time & stamp)
 {
-  OctomapServer::insertScan(sensor_origin, ground, nonground);
+  OctomapServer::insertScan(sensor_origin, ground, nonground, stamp);
 
   if (track_changes_) {
     trackChanges();

@@ -29,6 +29,10 @@
 #include <octomap_server/octomap_server.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_set>
 #include <limits>
 #include <memory>
 #include <string>
@@ -56,11 +60,29 @@ bool update_param(const std::vector<rclcpp::Parameter> & p, const std::string & 
 }  // namespace
 namespace octomap_server
 {
-OctomapServer::OctomapServer(const rclcpp::NodeOptions & node_options)
+OctomapServer::OctomapServer(
+  const rclcpp::NodeOptions & node_options, bool confirm_clearing_by_default)
 : Node("octomap_server", node_options)
 {
   using std::placeholders::_1;
   using std::placeholders::_2;
+
+  rcl_interfaces::msg::ParameterDescriptor clearing_parameter;
+  clearing_parameter.read_only = true;
+  confirm_clearing_ = declare_parameter(
+    "clearing_confirmation.enabled", confirm_clearing_by_default, clearing_parameter);
+  clearing_scans_ = declare_parameter("clearing_confirmation.occupied_scans", 5, clearing_parameter);
+  clearing_free_scans_ = declare_parameter("clearing_confirmation.free_scans", 0, clearing_parameter);
+  clearing_viewpoint_distance_ = declare_parameter(
+    "clearing_confirmation.viewpoint_distance", 0.3, clearing_parameter);
+  clearing_evidence_window_ = declare_parameter(
+    "clearing_confirmation.evidence_window", 5.0, clearing_parameter);
+  if (clearing_scans_ < 2 || clearing_free_scans_ < 0 || clearing_free_scans_ == 1 ||
+    !std::isfinite(clearing_viewpoint_distance_) || clearing_viewpoint_distance_ <= 0.0 ||
+    !std::isfinite(clearing_evidence_window_) || clearing_evidence_window_ <= 0.0)
+  {
+    throw std::invalid_argument("Invalid clearing_confirmation parameters");
+  }
 
   world_frame_id_ = declare_parameter("frame_id", "map");
   base_frame_id_ = declare_parameter("base_frame_id", "base_footprint");
@@ -446,6 +468,7 @@ bool OctomapServer::openFile(const std::string & filename)
   update_bbox_max_[1] = octree_->coordToKey(max_y);
   update_bbox_max_[2] = octree_->coordToKey(max_z);
 
+  resetClearingEvidence();
   bumpDeltaEpoch();   // CHANGED: a loaded file cannot be expressed as deltas
   publishAll(now());
 
@@ -539,7 +562,7 @@ void OctomapServer::insertCloudCallback(const PointCloud2::ConstSharedPtr cloud)
 
   const auto & t = sensor_to_world_transform_stamped.transform.translation;
   tf2::Vector3 sensor_to_world_vec3{t.x, t.y, t.z};
-  insertScan(sensor_to_world_vec3, pc_ground, pc_nonground);
+  insertScan(sensor_to_world_vec3, pc_ground, pc_nonground, cloud->header.stamp);
 
   // publishScanFree(cloud->header.stamp);   // NEW
 
@@ -608,9 +631,190 @@ void OctomapServer::insertCloudCallback(const PointCloud2::ConstSharedPtr cloud)
 //   scan_free_cloud_pub_->publish(msg);
 // }
 
+void OctomapServer::resetClearingEvidence()
+{
+  clearing_evidence_.clear();
+  last_clearing_scan_stamp_ = 0;
+  next_clearing_cleanup_ = {};
+  next_sparse_clear_ = {};
+}
+
+bool OctomapServer::applyClearingRay(
+  const octomap::OcTreeKey & key, const octomap::point3d & origin,
+  bool fresh_return, ClearingClock::time_point now, bool track_delta)
+{
+  auto pending = clearing_evidence_.find(key);
+  if (pending == clearing_evidence_.end()) {
+    const auto * node = octree_->search(key);
+    if (!node || !octree_->isNodeOccupied(node)) {
+      updateNodeTracked(key, false, track_delta);
+      return false;
+    }
+    if (!fresh_return) {
+      return false;
+    }
+    pending = clearing_evidence_.try_emplace(key).first;
+  }
+
+  auto & evidence = pending->second;
+  if (!fresh_return || (evidence.awaiting_free_confirmation && clearing_free_scans_ == 0)) {
+    return false;
+  }
+
+  if (evidence.scans == 0 ||
+    std::chrono::duration<double>(now - evidence.first_seen).count() > clearing_evidence_window_)
+  {
+    evidence.first_seen = now;
+    evidence.first_origin = origin;
+    evidence.scans = 0;
+    evidence.separated_viewpoint = false;
+  }
+  const auto required = evidence.awaiting_free_confirmation ? clearing_free_scans_ : clearing_scans_;
+  if (evidence.scans < required) {
+    ++evidence.scans;
+  }
+  evidence.separated_viewpoint |= (origin - evidence.first_origin).norm() >=
+    clearing_viewpoint_distance_;
+  if (evidence.scans < required || !evidence.separated_viewpoint) {
+    return false;
+  }
+
+  if (evidence.awaiting_free_confirmation) {
+    // Apply only the evidence gathered after the voxel became unknown.
+    const float log_odds = static_cast<float>(evidence.scans) * octree_->getProbMissLog();
+    if (log_odds < octree_->getOccupancyThresLog()) {
+      octree_->setNodeValue(key, log_odds);
+      clearing_evidence_.erase(pending);
+    }
+    return false;
+  }
+
+  return true;
+}
+
+bool OctomapServer::eraseSparseVoxels(const octomap::KeySet & keys)
+{
+  using TreeNode = OcTreeT::NodeType;
+  const TreeNode * root = octree_->getRoot();
+  std::unordered_set<const TreeNode *> removed;
+  for (const auto & key : keys) {
+    const TreeNode * node = root;
+    std::vector<const TreeNode *> branch{node};
+    unsigned int depth = 0;
+    for (; node && depth < octree_->getTreeDepth(); ++depth) {
+      const auto index = octomap::computeChildIdx(key, octree_->getTreeDepth() - depth - 1);
+      if (!octree_->nodeChildExists(node, index)) {
+        break;
+      }
+      node = octree_->getNodeChild(node, index);
+      branch.push_back(node);
+    }
+    if (depth != octree_->getTreeDepth()) {
+      continue;
+    }
+
+    // Omit empty ancestor branches too. Serializing one as a childless
+    // node would turn its entire volume into an observed pruned leaf.
+    removed.insert(node);
+    for (auto it = std::next(branch.rbegin()); it != branch.rend(); ++it) {
+      bool keep = false;
+      for (unsigned int index = 0; index < 8 && !keep; ++index) {
+        keep = octree_->nodeChildExists(*it, index) &&
+          removed.count(octree_->getNodeChild(*it, index)) == 0;
+      }
+      if (keep) {
+        break;
+      }
+      removed.insert(*it);
+    }
+  }
+  if (removed.empty()) {
+    return false;
+  }
+  if (removed.count(root)) {
+    octree_->clear();
+    return true;
+  }
+
+  // Humble's OctoMap deleteNode() can assert while removing the last child
+  // of a parent. Rebuild the sparsely affected tree using its full storage
+  // format, retaining every unrelated leaf and its original depth.
+  std::stringstream encoded(std::ios::in | std::ios::out | std::ios::binary);
+  const auto write = [&](const auto & recurse, const TreeNode * node) -> void {
+      node->writeData(encoded);
+      uint8_t children = 0;
+      for (unsigned int index = 0; index < 8; ++index) {
+        if (octree_->nodeChildExists(node, index) &&
+          removed.count(octree_->getNodeChild(node, index)) == 0)
+        {
+          children |= static_cast<uint8_t>(1u << index);
+        }
+      }
+      encoded.put(static_cast<char>(children));
+      for (unsigned int index = 0; index < 8; ++index) {
+        if (children & (1u << index)) {
+          recurse(recurse, octree_->getNodeChild(node, index));
+        }
+      }
+    };
+  write(write, root);
+  encoded.seekg(0);
+  OcTreeT rebuilt(octree_->getResolution());
+  if (!rebuilt.readData(encoded)) {
+    return false;
+  }
+  octree_->swapContent(rebuilt);
+  octree_->updateInnerOccupancy();
+  return true;
+}
+
+void OctomapServer::clearConfirmedVoxels(
+  const octomap::KeySet & confirmed, ClearingClock::time_point now)
+{
+  octomap::KeySet sparse;
+  for (const auto & key : confirmed) {
+    bool has_sibling = false;
+    for (unsigned int i = 1; i < 8 && !has_sibling; ++i) {
+      const octomap::OcTreeKey sibling(
+        key[0] ^ ((i >> 2) & 1u), key[1] ^ ((i >> 1) & 1u), key[2] ^ (i & 1u));
+      has_sibling = octree_->search(sibling) != nullptr;
+    }
+    if (has_sibling) {
+      octree_->deleteNode(key, octree_->getTreeDepth());
+    } else {
+      sparse.insert(key);
+    }
+  }
+
+  if (!sparse.empty() && now >= next_sparse_clear_) {
+    const bool rebuilt = eraseSparseVoxels(sparse);
+    next_sparse_clear_ = now + std::chrono::seconds(1);
+    if (!rebuilt) {
+      RCLCPP_WARN(get_logger(), "Could not remove sparse occupied voxels. Retaining occupancy.");
+    }
+  }
+
+  bool cleared_to_unknown = false;
+  for (const auto & key : confirmed) {
+    if (octree_->search(key)) {
+      continue;
+    }
+    auto & evidence = clearing_evidence_.at(key);
+    evidence.awaiting_free_confirmation = true;
+    evidence.scans = 0;
+    updateMinKey(key, update_bbox_min_);
+    updateMaxKey(key, update_bbox_max_);
+    cleared_to_unknown = true;
+  }
+  if (cleared_to_unknown) {
+    // A delta removal alone cannot distinguish unknown from free.
+    bumpDeltaEpoch();
+  }
+}
+
 void OctomapServer::insertScan(
   const tf2::Vector3 & sensor_origin_tf, const PCLPointCloud & ground,
-  const PCLPointCloud & nonground)
+  const PCLPointCloud & nonground, const rclcpp::Time & stamp)
 {
   const auto sensor_origin = octomap::pointTfToOctomap(sensor_origin_tf);
 
@@ -618,10 +822,30 @@ void OctomapServer::insertScan(
     !octree_->coordToKeyChecked(sensor_origin, update_bbox_max_))
   {
     RCLCPP_ERROR_STREAM(get_logger(), "Could not generate Key for origin " << sensor_origin);
+    return;
   }
 
-  // instead of direct scan insertion, compute update to filter ground:
-  octomap::KeySet free_cells, occupied_cells;
+  const auto now = ClearingClock::now();
+  const bool fresh = confirm_clearing_ && stamp.nanoseconds() > last_clearing_scan_stamp_;
+  if (fresh) {
+    last_clearing_scan_stamp_ = stamp.nanoseconds();
+  }
+  if (confirm_clearing_ && now >= next_clearing_cleanup_) {
+    next_clearing_cleanup_ = now + std::chrono::seconds(1);
+    for (auto it = clearing_evidence_.begin(); it != clearing_evidence_.end();) {
+      if (!it->second.awaiting_free_confirmation &&
+        std::chrono::duration<double>(now - it->second.first_seen).count() > clearing_evidence_window_)
+      {
+        it = clearing_evidence_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  // Use actual in-range obstacle returns to confirm clearing. Ground-filtered
+  // points and truncated rays may still update ordinary free space.
+  octomap::KeySet free_cells, return_rays, occupied_cells;
   // insert ground points only as free:
   for (PCLPointCloud::const_iterator it = ground.begin(); it != ground.end(); ++it) {
     octomap::point3d point(it->x, it->y, it->z);
@@ -651,7 +875,9 @@ void OctomapServer::insertScan(
     if ((max_range_ < 0.0) || ((point - sensor_origin).norm() <= max_range_) ) {
       // free cells
       if (octree_->computeRayKeys(sensor_origin, point, key_ray_)) {
-        free_cells.insert(key_ray_.begin(), key_ray_.end());
+        auto & cells = fresh ? return_rays : free_cells;
+        // Ray keys exclude the measured endpoint.
+        cells.insert(key_ray_.begin(), key_ray_.end());
       }
       // occupied endpoint
       octomap::OcTreeKey key;
@@ -682,36 +908,36 @@ void OctomapServer::insertScan(
     }
   }
 
-  // // CHANGED: decide once per scan whether changes are recorded
-  // const bool track_delta = deltaWanted();
-  // const bool collect_scan_free = scanFreeWanted();
-  // scan_free_keys_.clear();
-  // if (collect_scan_free) {
-  //   scan_free_keys_.reserve(free_cells.size());
-  // }
-
-  // // mark free cells only if not seen occupied in this cloud
-  // for (auto it = free_cells.begin(), end = free_cells.end(); it != end; ++it) {
-  //   if (occupied_cells.find(*it) == occupied_cells.end()) {
-  //     updateNodeTracked(*it, false, track_delta);
-  //     if (collect_scan_free) {
-  //       scan_free_keys_.push_back(*it);
-  //     }
-  //   }
-  // }
-
   const bool track_delta = deltaWanted();
+  octomap::KeySet confirmed;
 
-  // mark free cells only if not seen occupied in this cloud
-  for (auto it = free_cells.begin(), end = free_cells.end(); it != end; ++it) {
-    if (occupied_cells.find(*it) == occupied_cells.end()) {
-      updateNodeTracked(*it, false, track_delta);
+  for (const auto & key : return_rays) {
+    if (occupied_cells.count(key) == 0 &&
+      applyClearingRay(key, sensor_origin, true, now, track_delta))
+    {
+      confirmed.insert(key);
+    }
+  }
+  for (const auto & key : free_cells) {
+    if (occupied_cells.count(key) != 0 || return_rays.count(key) != 0) {
+      continue;
+    }
+    if (confirm_clearing_) {
+      applyClearingRay(key, sensor_origin, false, now, track_delta);
+    } else {
+      updateNodeTracked(key, false, track_delta);
     }
   }
 
-  // now mark all occupied cells:
-  for (auto it = occupied_cells.begin(), end = occupied_cells.end(); it != end; it++) {
-    updateNodeTracked(*it, true, track_delta);
+  for (const auto & key : occupied_cells) {
+    if (confirm_clearing_) {
+      clearing_evidence_.erase(key);
+    }
+    updateNodeTracked(key, true, track_delta);
+  }
+
+  if (!confirmed.empty()) {
+    clearConfirmedVoxels(confirmed, now);
   }
 
   // TODO(someone): eval lazy+updateInner vs. proper insertion
@@ -1096,6 +1322,17 @@ bool OctomapServer::clearBBoxSrv(
     it->setLogOdds(octomap::logodds(thres_min));
     // octree_->updateNode(it.getKey(), -6.0f);
   }
+  for (auto it = clearing_evidence_.begin(); it != clearing_evidence_.end();) {
+    const auto point = octree_->keyToCoord(it->first);
+    if (point.x() >= min.x() && point.x() <= max.x() &&
+      point.y() >= min.y() && point.y() <= max.y() &&
+      point.z() >= min.z() && point.z() <= max.z())
+    {
+      it = clearing_evidence_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   // TODO(someone): eval which is faster (setLogOdds+updateInner or updateNode)
   octree_->updateInnerOccupancy();
   bumpDeltaEpoch();   // CHANGED
@@ -1112,6 +1349,7 @@ bool OctomapServer::resetSrv(
   occupied_nodes_vis.markers.resize(tree_depth_ + 1);
   const auto rostime = now();
   octree_->clear();
+  resetClearingEvidence();
   bumpDeltaEpoch();   // CHANGED
   // clear 2D map:
   gridmap_.data.clear();
@@ -1719,18 +1957,19 @@ bool OctomapServer::deltaWanted() const
 void OctomapServer::updateNodeTracked(
   const octomap::OcTreeKey & key, bool occupied, bool track)
 {
-  if (!track) {
+  if (!track && !(confirm_clearing_ && occupied)) {
     octree_->updateNode(key, occupied);
     return;
   }
 
-  // copy what we need BEFORE the update (the node can be pruned / replaced by it)
+  // Copy state before the update, which can prune or replace the old node.
   const auto old_node = octree_->search(key);
-  const bool was_occupied = (old_node != nullptr) && octree_->isNodeOccupied(old_node);
-  const float old_logodds = (old_node != nullptr) ? old_node->getLogOdds() : 0.0f;
-
-  const auto new_node = octree_->updateNode(key, occupied);
-  if (new_node == nullptr) {
+  const bool was_occupied = old_node && octree_->isNodeOccupied(old_node);
+  const float old_logodds = old_node ? old_node->getLogOdds() : 0.0f;
+  const auto new_node = confirm_clearing_ && occupied && !was_occupied ?
+    octree_->setNodeValue(key, std::max(octree_->getProbHitLog(), octree_->getOccupancyThresLog())) :
+    octree_->updateNode(key, occupied);
+  if (!track || new_node == nullptr) {
     return;
   }
   const bool is_occupied = octree_->isNodeOccupied(new_node);
