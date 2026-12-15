@@ -1138,7 +1138,9 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
 
       // Ignore speckles in the map:
       if (filter_speckles_ && (it.getDepth() == tree_depth_ + 1) && isSpeckleNode(it.getKey())) {
-        RCLCPP_DEBUG(get_logger(), "Ignoring single speckle at (%f,%f,%f)", x, y, z);
+        static thread_local rclcpp::Clock speckle_log_clock(RCL_STEADY_TIME);
+        RCLCPP_DEBUG_THROTTLE(get_logger(),speckle_log_clock,5000,
+          "[SPECKLE_DEBUG] example_x_m=%f example_y_m=%f example_z_m=%f", x, y, z);
         continue;
       }  // else: current octree node is no speckle, send it out
 
