@@ -82,6 +82,14 @@ OctomapServer::OctomapServer(
   const rclcpp::NodeOptions & node_options, bool confirm_clearing_by_default)
 : Node("octomap_server", node_options)
 {
+    log_mode_sub_ = create_subscription<std_msgs::msg::String>(
+      "/ngd/log_mode", rclcpp::QoS(1).reliable().transient_local(),
+      [this](std_msgs::msg::String::ConstSharedPtr msg) {
+        if (msg->data != "normal" && msg->data != "verbose") return;
+        auto logger = get_logger();
+        logger.set_level(msg->data == "verbose" ? rclcpp::Logger::Level::Debug : rclcpp::Logger::Level::Info);
+        RCLCPP_INFO(logger, "[LOG_MODE_CHANGED] mode=%s", msg->data.c_str());
+      });
   using std::placeholders::_1;
   using std::placeholders::_2;
 
@@ -1304,7 +1312,12 @@ void OctomapServer::publishAll(const rclcpp::Time & rostime)
   }
   publishDelta(occupied_stamp);
   double total_elapsed = (rclcpp::Clock{}.now() - start_time).seconds();
-  RCLCPP_DEBUG(get_logger(), "Map publishing in OctomapServer took %f sec", total_elapsed);
+  static thread_local rclcpp::Clock log_clock(RCL_STEADY_TIME);
+  RCLCPP_INFO_THROTTLE(get_logger(), log_clock, 5000,
+    "[STATUS] nodes=%zu resolution_m=%.3f publish_ms=%.3f",
+    octomap_size, octree_->getResolution(), total_elapsed*1000.0);
+  RCLCPP_DEBUG_THROTTLE(get_logger(), log_clock, 2000,
+    "[PUBLISH_DEBUG] nodes=%zu publish_ms=%.3f",octomap_size,total_elapsed*1000.0);
 }
 
 bool OctomapServer::onOctomapBinarySrv(
