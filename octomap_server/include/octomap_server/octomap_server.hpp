@@ -46,6 +46,7 @@
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "std_msgs/msg/color_rgba.hpp"
+#include "std_msgs/msg/string.hpp"
 
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_srvs/srv/empty.hpp"
@@ -132,6 +133,7 @@ public:
   void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
 
 protected:
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr log_mode_sub_;
   inline static void updateMinKey(const octomap::OcTreeKey & in, octomap::OcTreeKey & min)
   {
     for (size_t i = 0; i < 3; ++i) {
